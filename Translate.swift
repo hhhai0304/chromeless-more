@@ -450,7 +450,7 @@ final class TranslatePopover {
     /// Repositions on a second call, so pressing ⇧ again on a new selection
     /// moves the bubble instead of stacking another one.
     func show(text: String, relativeTo rect: NSRect, of view: NSView) {
-        content.loadViewIfNeeded()
+        _ = content.view
         currentText = text
         if popover == nil {
             let p = NSPopover()
