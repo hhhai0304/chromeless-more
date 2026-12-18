@@ -1,5 +1,4 @@
 import Cocoa
-import NaturalLanguage
 import WebKit
 
 // MARK: - Preference
@@ -8,13 +7,71 @@ import WebKit
 /// the gesture is deliberate enough that it earns its keep — and shared by
 /// every window, which is why it lives in defaults rather than on a controller.
 enum TranslatePreference {
-    private static let key = "ChromelessTranslateOnShift"
+    private static let shiftKey = "ChromelessTranslateOnShift"
+    private static let sourceKey = "ChromelessTranslateSource"
+    private static let targetKey = "ChromelessTranslateTarget"
 
-    static var isOn: Bool { UserDefaults.standard.object(forKey: key) as? Bool ?? true }
+    static var isOn: Bool { UserDefaults.standard.object(forKey: shiftKey) as? Bool ?? true }
 
-    static func set(_ on: Bool) {
-        UserDefaults.standard.set(on, forKey: key)
-    }
+    static func set(_ on: Bool) { UserDefaults.standard.set(on, forKey: shiftKey) }
+
+    /// The pair the popover opens with. Kept in defaults so the latest pick
+    /// survives both popover dismissal and app restarts.
+    static var source: String { UserDefaults.standard.string(forKey: sourceKey) ?? "auto" }
+    static var target: String { UserDefaults.standard.string(forKey: targetKey) ?? "vi" }
+
+    static func setSource(_ code: String) { UserDefaults.standard.set(code, forKey: sourceKey) }
+    static func setTarget(_ code: String) { UserDefaults.standard.set(code, forKey: targetKey) }
+}
+
+// MARK: - Languages
+
+struct TranslateLanguage {
+    let code: String
+    let name: String
+}
+
+enum TranslateLanguages {
+    static let auto = TranslateLanguage(code: "auto", name: "Auto-detect")
+
+    static let all: [TranslateLanguage] = [
+        TranslateLanguage(code: "en", name: "English"),
+        TranslateLanguage(code: "vi", name: "Vietnamese"),
+        TranslateLanguage(code: "zh-CN", name: "Chinese (Simplified)"),
+        TranslateLanguage(code: "zh-TW", name: "Chinese (Traditional)"),
+        TranslateLanguage(code: "ja", name: "Japanese"),
+        TranslateLanguage(code: "ko", name: "Korean"),
+        TranslateLanguage(code: "fr", name: "French"),
+        TranslateLanguage(code: "de", name: "German"),
+        TranslateLanguage(code: "es", name: "Spanish"),
+        TranslateLanguage(code: "pt", name: "Portuguese"),
+        TranslateLanguage(code: "it", name: "Italian"),
+        TranslateLanguage(code: "ru", name: "Russian"),
+        TranslateLanguage(code: "th", name: "Thai"),
+        TranslateLanguage(code: "id", name: "Indonesian"),
+        TranslateLanguage(code: "ms", name: "Malay"),
+        TranslateLanguage(code: "ar", name: "Arabic"),
+        TranslateLanguage(code: "hi", name: "Hindi"),
+        TranslateLanguage(code: "nl", name: "Dutch"),
+        TranslateLanguage(code: "tr", name: "Turkish"),
+        TranslateLanguage(code: "pl", name: "Polish"),
+        TranslateLanguage(code: "uk", name: "Ukrainian"),
+        TranslateLanguage(code: "sv", name: "Swedish"),
+        TranslateLanguage(code: "da", name: "Danish"),
+        TranslateLanguage(code: "fi", name: "Finnish"),
+        TranslateLanguage(code: "cs", name: "Czech"),
+        TranslateLanguage(code: "el", name: "Greek"),
+        TranslateLanguage(code: "he", name: "Hebrew"),
+        TranslateLanguage(code: "hu", name: "Hungarian"),
+        TranslateLanguage(code: "ro", name: "Romanian"),
+        TranslateLanguage(code: "bg", name: "Bulgarian"),
+        TranslateLanguage(code: "km", name: "Khmer"),
+        TranslateLanguage(code: "lo", name: "Lao"),
+        TranslateLanguage(code: "my", name: "Burmese"),
+    ]
+
+    static let sources: [TranslateLanguage] = [auto] + all
+    static let targets: [TranslateLanguage] = all
 }
 
 // MARK: - Page script
@@ -28,6 +85,7 @@ enum TranslatePreference {
 let translateTriggerScript = """
 (function () {
   var armed = false;
+  var lastTrigger = 0;
   function post(payload) {
     try { window.webkit.messageHandlers.chromelessTranslate.postMessage(payload); } catch (e) {}
   }
@@ -62,15 +120,26 @@ let translateTriggerScript = """
     if (!r || (!r.width && !r.height)) return null;
     return { text: String(sel), x: r.left, y: r.top, w: r.width, h: r.height };
   }
-  document.addEventListener("keydown", function (e) {
-    // Any other key is intent to keep working — ⌘⇧S to shoot, typing to
-    // replace the selection — so the bubble gets out of the way.
-    if (e.key !== "Shift") { dismiss(); return; }
+  function trigger(e) {
     if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+    var now = Date.now();
+    if (now - lastTrigger < 300) return;
     var i = info();
     if (!i) return;
+    lastTrigger = now;
     armed = true;
     post({ text: i.text.slice(0, 4000), x: i.x, y: i.y, w: i.w, h: i.h });
+  }
+  document.addEventListener("keydown", function (e) {
+    // Any other key is intent to keep working — typing to replace the
+    // selection — so the bubble gets out of the way.
+    if (e.key !== "Shift") { dismiss(); return; }
+    trigger(e);
+  }, true);
+  // Some pages consume the modifier keydown; keyup is the fallback so a
+  // selection still translates when only the release reaches the document.
+  document.addEventListener("keyup", function (e) {
+    if (e.key === "Shift") trigger(e);
   }, true);
   document.addEventListener("scroll", dismiss, { capture: true, passive: true });
   document.addEventListener("mousedown", dismiss, true);
@@ -79,6 +148,35 @@ let translateTriggerScript = """
     if (!s || s.isCollapsed || !String(s).trim()) dismiss();
   });
   window.addEventListener("resize", dismiss);
+})();
+"""
+
+/// Reads the current selection on demand — used by the Tools menu item and
+/// the context menu, which have no Shift keypress to piggyback on.
+let translateSelectionScript = """
+(function () {
+  var el = document.activeElement;
+  if (el && (el.tagName === "TEXTAREA" ||
+             (el.tagName === "INPUT" &&
+              !/^(checkbox|radio|button|submit|reset|file|image|range|color|hidden)$/i.test(el.type)))) {
+    var s = el.selectionStart, e = el.selectionEnd;
+    if (typeof s === "number" && typeof e === "number" && e > s) {
+      var t = el.value.substring(s, e);
+      if (t.trim()) {
+        var r = el.getBoundingClientRect();
+        return { text: t, x: r.left, y: r.top, w: r.width, h: r.height };
+      }
+    }
+    return null;
+  }
+  var sel = window.getSelection();
+  if (!sel || sel.isCollapsed || !String(sel).trim()) return null;
+  var range;
+  try { range = sel.getRangeAt(0); } catch (e) { return null; }
+  var rects = range.getClientRects();
+  var r = (rects && rects.length) ? rects[0] : range.getBoundingClientRect();
+  if (!r || (!r.width && !r.height)) return null;
+  return { text: String(sel).slice(0, 4000), x: r.left, y: r.top, w: r.width, h: r.height };
 })();
 """
 
@@ -95,188 +193,133 @@ final class TranslateRouter: NSObject, WKScriptMessageHandler {
     }
 }
 
-// MARK: - System translation overlay
+// MARK: - Google Translate
 
-/// Presents the same translation overlay WebKit shows for its context-menu
-/// Translate item. That UI is `LTUITranslationViewController` from the private
-/// `TranslationUIServices` framework — WebKit instantiates it directly into an
-/// NSPopover, and so do we. Everything is looked up dynamically, so a system
-/// where the framework or the service is missing simply reports unavailable
-/// and the caller falls back to the AI pipeline.
-///
-/// Unlike WebKit — which only sets `text` and lets the overlay guess — the
-/// target locale is pinned to Vietnamese so the pair is right every time, and
-/// Vietnamese input flips the pair to translate into English.
-final class SystemTranslationOverlay {
-    private var popover: NSPopover?
-
-    /// Resolved once; a missing framework or class means the feature never
-    /// existed on this system and there is nothing to retry.
-    private static let viewControllerClass: NSViewController.Type? = {
-        guard let bundle = Bundle(path: "/System/Library/PrivateFrameworks/TranslationUIServices.framework"),
-              bundle.load(),
-              let cls = NSClassFromString("LTUITranslationViewController") as? NSViewController.Type
-        else { return nil }
-        return cls
-    }()
-
-    /// Checked on every call — like WebKit's canHandleContextMenuTranslation —
-    /// because the service can be toggled in System Settings at runtime.
-    static var isAvailable: Bool {
-        guard let cls = viewControllerClass else { return false }
-        return (cls as AnyObject).value(forKey: "available") as? Bool ?? false
-    }
-
-    /// Anchors the overlay to the selection rect. Returns false when the
-    /// service is unavailable and nothing was presented.
-    @discardableResult
-    func show(text: String, relativeTo rect: NSRect, of view: NSView) -> Bool {
-        guard let cls = Self.viewControllerClass, Self.isAvailable else { return false }
-        let controller = cls.init()
-        controller.setValue(NSAttributedString(string: text), forKey: "text")
-        let (source, target) = Self.languagePair(for: text)
-        controller.setValue(NSLocale(localeIdentifier: source), forKey: "sourceLocale")
-        controller.setValue(NSLocale(localeIdentifier: target), forKey: "targetLocale")
-        if let metaClass = NSClassFromString("LTUISourceMeta") as? NSObject.Type {
-            let meta = metaClass.init()
-            meta.setValue(0, forKey: "origin") // LTUISourceMetaOriginUnspecified
-            controller.setValue(meta, forKey: "sourceMeta")
-        }
-        if controller.preferredContentSize == .zero {
-            controller.preferredContentSize = NSSize(width: 400, height: 400)
-        }
-        let pop = NSPopover()
-        pop.behavior = .transient
-        pop.appearance = view.effectiveAppearance
-        pop.animates = true
-        pop.contentViewController = controller
-        pop.contentSize = controller.preferredContentSize
-        popover?.close()
-        popover = pop
-        // A keyboard trigger has no click point, so the overlay sits at the
-        // selection's trailing edge — WebKit's aim == center branch — rather
-        // than below it like the AI fallback bubble.
-        let edge: NSRectEdge = view.userInterfaceLayoutDirection == .rightToLeft ? .minX : .maxX
-        pop.show(relativeTo: rect, of: view, preferredEdge: edge)
-        return true
-    }
-
-    func close() {
-        popover?.close()
-        popover = nil
-    }
-
-    /// What the selection most likely is, and what it should become:
-    /// Vietnamese input means the reader wants English, anything else wants
-    /// Vietnamese. The source must always be pinned — unset, the overlay
-    /// stops at a "Choose Language" prompt on every presentation.
-    ///
-    /// The recognizer is trusted only when it is sure: real sentences score
-    /// above 0.9, while isolated words and proper nouns produce noise like
-    /// Dutch-for-"Terminator" that would pin an absurd pair. Below the
-    /// threshold the fallback is English — the foreign language a Vietnamese
-    /// reader overwhelmingly Shift-selects — and the overlay's own picker is
-    /// still there for the rare miss. The recognizer only needs the head of
-    /// the text — dominance is stable long before 500 characters.
-    static func languagePair(for text: String) -> (source: String, target: String) {
-        let recognizer = NLLanguageRecognizer()
-        recognizer.processString(String(text.prefix(500)))
-        guard let dominant = recognizer.dominantLanguage else { return ("en_US", "vi_VN") }
-        if dominant == .vietnamese { return ("vi_VN", "en_US") }
-        let confidence = recognizer.languageHypotheses(withMaximum: 1)[dominant] ?? 0
-        return (confidence >= 0.6 ? localeIdentifier(for: dominant.rawValue) : "en_US", "vi_VN")
-    }
-
-    /// Turns a language tag into the region-qualified form the translation
-    /// service's assets are keyed on — "en" → "en_US", "zh-Hans" → "zh_CN".
-    /// Bare language tags are rejected outright: the engine reports the pair
-    /// as unsupported instead of normalizing them.
-    private static func localeIdentifier(for languageTag: String) -> String {
-        let parts = Locale.Language(identifier: languageTag).maximalIdentifier.split(separator: "-")
-        guard parts.count > 1, let region = parts.last,
-              (region.count == 2 && region.allSatisfy(\.isLetter)) ||
-              (region.count == 3 && region.allSatisfy(\.isNumber))
-        else { return languageTag }
-        return "\(parts[0])_\(region.uppercased())"
-    }
+private struct TranslateFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }
 
-// MARK: - Translator
-
-/// The AI pipeline behind the system overlay, used only when the overlay
-/// service is missing or disabled. `onUpdate` carries the running text plus a
-/// footer naming the model that produced it.
-final class Translator {
-    private var stream: AIStream?
+/// The free Google Translate web endpoint — no API key, no account. It returns
+/// the translated segments plus the language Google detected, which is what
+/// lets the "Auto-detect" source keep the popover honest about the pair.
+final class GoogleTranslator {
+    private var task: URLSessionDataTask?
+    private var generation = 0
 
     func cancel() {
-        stream?.cancel()
-        stream = nil
+        generation += 1
+        task?.cancel()
+        task = nil
     }
 
-    func translate(_ text: String,
-                   onUpdate: @escaping (_ text: String, _ note: String) -> Void,
-                   onFinish: @escaping (Error?) -> Void) {
+    func translate(text: String, source: String, target: String,
+                   completion: @escaping (Result<(text: String, detected: String?), Error>) -> Void) {
         cancel()
-        let settings = aiSettingsStore.settings
-        guard let ref = settings.resolve(nil), let provider = settings.provider(ref.providerID) else {
-            onFinish(AIError(message: settings.isBlank
-                ? "System translation isn't available on this Mac — set up a provider in View ▸ AI Settings."
-                : "System translation isn't available — check the connection in View ▸ AI Settings."))
-            return
-        }
-        let note = "AI · \(AISettings.shortModel(ref.model))"
-        let body: [String: Any] = [
-            "model": ref.model,
-            "messages": [
-                ["role": "system", "content": """
-                Translate the user's text to Vietnamese. If the text is already \
-                in Vietnamese, translate it to English instead. Output only the \
-                translation — no quotes, no explanations, preserve line breaks.
-                """],
-                ["role": "user", "content": text],
-            ],
-            "stream": true,
+        let generation = self.generation
+        var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")
+        components?.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: source),
+            URLQueryItem(name: "tl", value: target),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: String(text.prefix(4000))),
         ]
-        guard let request = AIClient.request("/chat/completions", baseURL: provider.baseURL,
-                                             key: provider.apiKey, method: "POST", body: body) else {
-            onFinish(AIError(message: "Could not build the request for \(provider.baseURL)."))
+        guard let url = components?.url else {
+            completion(.failure(TranslateFailure(message: "Could not build the translation request.")))
             return
         }
-        var accumulated = ""
-        stream = AIStream(
-            request: request,
-            onDelta: { chunk in
-                accumulated += chunk
-                onUpdate(accumulated, note)
-            },
-            onFinish: onFinish)
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        task = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+            DispatchQueue.main.async {
+                guard let self, self.generation == generation else { return }
+                if let error = error {
+                    if (error as NSError).code == NSURLErrorCancelled { return }
+                    completion(.failure(error))
+                    return
+                }
+                guard let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode) else {
+                    completion(.failure(TranslateFailure(
+                        message: "Google Translate is unavailable right now.")))
+                    return
+                }
+                guard let data,
+                      let object = try? JSONSerialization.jsonObject(with: data),
+                      let payload = object as? [Any],
+                      let segments = payload.first as? [Any] else {
+                    completion(.failure(TranslateFailure(
+                        message: "Google Translate returned an unexpected response.")))
+                    return
+                }
+                var pieces: [String] = []
+                for segment in segments {
+                    if let parts = segment as? [Any], let piece = parts.first as? String {
+                        pieces.append(piece)
+                    }
+                }
+                let translated = pieces.joined()
+                guard !translated.isEmpty else {
+                    completion(.failure(TranslateFailure(
+                        message: "Google Translate returned no text.")))
+                    return
+                }
+                var detected: String?
+                if payload.count > 2 { detected = payload[2] as? String }
+                completion(.success((text: translated, detected: detected)))
+            }
+        }
+        task?.resume()
     }
 }
 
 // MARK: - Popover
 
 final class TranslatePopoverViewController: NSViewController {
-    private static let width: CGFloat = 340
+    private static let width: CGFloat = 380
+    private static let controlsHeight: CGFloat = 34
     private static let footerHeight: CGFloat = 22
+
+    private let sourcePopup = NSPopUpButton()
+    private let targetPopup = NSPopUpButton()
+    private let arrowLabel = NSTextField(labelWithString: "→")
     private let scrollView = NSScrollView()
     private let textView = NSTextView()
     private let footer = NSTextField(labelWithString: "")
     private let spinner = NSProgressIndicator()
 
-    override func loadView() {
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 84))
+    var onLanguageChange: (() -> Void)?
 
-        scrollView.frame = NSRect(x: 0, y: Self.footerHeight,
-                                  width: Self.width, height: 84 - Self.footerHeight)
-        scrollView.autoresizingMask = [.width, .height]
+    override func loadView() {
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 180))
+
+        sourcePopup.controlSize = .small
+        sourcePopup.font = .systemFont(ofSize: 11)
+        sourcePopup.addItems(withTitles: TranslateLanguages.sources.map(\.name))
+        sourcePopup.target = self
+        sourcePopup.action = #selector(languageChanged(_:))
+        sourcePopup.toolTip = "Source language"
+
+        targetPopup.controlSize = .small
+        targetPopup.font = .systemFont(ofSize: 11)
+        targetPopup.addItems(withTitles: TranslateLanguages.targets.map(\.name))
+        targetPopup.target = self
+        targetPopup.action = #selector(languageChanged(_:))
+        targetPopup.toolTip = "Target language"
+
+        arrowLabel.alignment = .center
+        arrowLabel.textColor = .secondaryLabelColor
+        arrowLabel.font = .systemFont(ofSize: 12)
+
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
 
-        textView.frame = scrollView.bounds
-        textView.autoresizingMask = [.width]
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = false
@@ -291,20 +334,49 @@ final class TranslatePopoverViewController: NSViewController {
         footer.font = .systemFont(ofSize: 10)
         footer.textColor = .secondaryLabelColor
         footer.lineBreakMode = .byTruncatingTail
-        footer.frame = NSRect(x: 10, y: 3, width: Self.width - 44, height: 14)
-        footer.autoresizingMask = [.width, .maxYMargin]
 
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
-        spinner.frame = NSRect(x: Self.width - 24, y: 3, width: 16, height: 16)
-        spinner.autoresizingMask = [.minXMargin, .maxYMargin]
 
+        root.addSubview(sourcePopup)
+        root.addSubview(arrowLabel)
+        root.addSubview(targetPopup)
         root.addSubview(scrollView)
         root.addSubview(footer)
         root.addSubview(spinner)
         view = root
         preferredContentSize = root.frame.size
+        syncPreferences()
+        layoutContent()
+    }
+
+    @objc private func languageChanged(_ sender: Any?) {
+        TranslatePreference.setSource(selectedSource)
+        TranslatePreference.setTarget(selectedTarget)
+        onLanguageChange?()
+    }
+
+    var selectedSource: String {
+        let index = sourcePopup.indexOfSelectedItem
+        return TranslateLanguages.sources.indices.contains(index)
+            ? TranslateLanguages.sources[index].code : "auto"
+    }
+
+    var selectedTarget: String {
+        let index = targetPopup.indexOfSelectedItem
+        return TranslateLanguages.targets.indices.contains(index)
+            ? TranslateLanguages.targets[index].code : "vi"
+    }
+
+    func syncPreferences() {
+        let source = TranslatePreference.source
+        let sourceIndex = TranslateLanguages.sources.firstIndex { $0.code == source } ?? 0
+        sourcePopup.selectItem(at: sourceIndex)
+        let target = TranslatePreference.target
+        let targetIndex = TranslateLanguages.targets.firstIndex { $0.code == target }
+            ?? TranslateLanguages.targets.firstIndex { $0.code == "vi" } ?? 0
+        targetPopup.selectItem(at: targetIndex)
     }
 
     func showLoading() {
@@ -343,8 +415,23 @@ final class TranslatePopoverViewController: NSViewController {
               let layout = textView.layoutManager else { return }
         layout.ensureLayout(for: container)
         let used = layout.usedRect(for: container).height
-        let height = min(max(used + 16 + Self.footerHeight, 56), 320)
+        let textHeight = min(max(used + 16, 48), 320)
+        let height = Self.controlsHeight + Self.footerHeight + textHeight
         preferredContentSize = NSSize(width: Self.width, height: height)
+        layoutContent()
+    }
+
+    private func layoutContent() {
+        let height = preferredContentSize.height
+        sourcePopup.frame = NSRect(x: 10, y: height - 28, width: 170, height: 24)
+        arrowLabel.frame = NSRect(x: 182, y: height - 28, width: 14, height: 24)
+        targetPopup.frame = NSRect(x: 198, y: height - 28, width: 172, height: 24)
+        let scrollHeight = max(20, height - Self.controlsHeight - Self.footerHeight)
+        scrollView.frame = NSRect(x: 0, y: Self.footerHeight,
+                                  width: Self.width, height: scrollHeight)
+        textView.frame = NSRect(x: 0, y: 0, width: Self.width, height: scrollHeight)
+        footer.frame = NSRect(x: 10, y: 3, width: Self.width - 44, height: 14)
+        spinner.frame = NSRect(x: Self.width - 24, y: 3, width: 16, height: 16)
     }
 }
 
@@ -353,10 +440,18 @@ final class TranslatePopoverViewController: NSViewController {
 final class TranslatePopover {
     private var popover: NSPopover?
     private let content = TranslatePopoverViewController()
+    private let translator = GoogleTranslator()
+    private var currentText = ""
+
+    init() {
+        content.onLanguageChange = { [weak self] in self?.translate() }
+    }
 
     /// Repositions on a second call, so pressing ⇧ again on a new selection
     /// moves the bubble instead of stacking another one.
-    func show(relativeTo rect: NSRect, of view: NSView) {
+    func show(text: String, relativeTo rect: NSRect, of view: NSView) {
+        content.loadViewIfNeeded()
+        currentText = text
         if popover == nil {
             let p = NSPopover()
             p.behavior = .transient
@@ -364,13 +459,34 @@ final class TranslatePopover {
             p.contentViewController = content
             popover = p
         }
+        content.syncPreferences()
         content.showLoading()
         // .maxY, not .minY: the web view is flipped, so max-Y is the rect's
         // visually lower edge — the popover lands under the selection.
         popover?.show(relativeTo: rect, of: view, preferredEdge: .maxY)
+        translate()
     }
 
-    func update(_ text: String, note: String) { content.setResult(text, note: note) }
-    func fail(_ message: String) { content.setError(message) }
-    func close() { popover?.close() }
+    private func translate() {
+        guard !currentText.isEmpty else { return }
+        content.showLoading()
+        translator.translate(text: currentText,
+                             source: content.selectedSource,
+                             target: content.selectedTarget) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let value):
+                let note = value.detected.map { "Google Translate · \($0)" } ?? "Google Translate"
+                self.content.setResult(value.text, note: note)
+            case .failure(let error):
+                self.content.setError(error.localizedDescription)
+            }
+        }
+    }
+
+    func close() {
+        translator.cancel()
+        popover?.close()
+        popover = nil
+    }
 }

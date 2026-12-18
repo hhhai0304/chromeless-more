@@ -692,7 +692,7 @@ final class RemoteControlServer {
                     + "switching away from it would take the foreground"])
                 return
             }
-            wc.selectTab(at: ti)
+            wc.selectTab(at: ti, focus: false)
             done(["ok": true, "window": wi, "tab": ti])
         }
     }

@@ -179,6 +179,12 @@ enum CaptureGuard {
     /// and that a window-scoped grab has to escalate to a whole-display one to
     /// get the page — which is a thing administrators notice.
     static func apply(to window: NSWindow) {
-        window.sharingType = .none
+        setAllowed(false, for: window)
+    }
+
+    /// Lets the Tools menu flip one window back to capturable without
+    /// weakening the default for every other window.
+    static func setAllowed(_ allowed: Bool, for window: NSWindow?) {
+        window?.sharingType = allowed ? .readOnly : .none
     }
 }

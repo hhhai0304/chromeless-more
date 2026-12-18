@@ -289,16 +289,16 @@ final class ProfileStore {
         save()
     }
 
-    // Drops every recorded visit under the domain, along with a lastURL
-    // pointing at it — otherwise the next launch would resurrect a page whose
-    // site data was just wiped.
-    func removeHistory(forDomain domain: String, in profile: BrowserProfile) {
+    // Drops every recorded visit under the host (or its subdomains when asked),
+    // along with a lastURL pointing at it — otherwise the next launch would
+    // resurrect a page whose site data was just wiped.
+    func removeHistory(forHost host: String, includeSubdomains: Bool, in profile: BrowserProfile) {
         guard let index = profiles.firstIndex(where: { $0.id == profile.id }) else { return }
         profiles[index].history.removeAll {
-            URL(string: $0)?.host.flatMap { registrableDomain(for: $0) } == domain
+            hostMatches(URL(string: $0)?.host, target: host, includeSubdomains: includeSubdomains)
         }
-        if let host = profiles[index].lastURL.flatMap({ URL(string: $0)?.host }),
-           registrableDomain(for: host) == domain {
+        if hostMatches(profiles[index].lastURL.flatMap { URL(string: $0)?.host },
+                       target: host, includeSubdomains: includeSubdomains) {
             profiles[index].lastURL = nil
         }
         profiles[index].updatedAt = Date()
@@ -1172,6 +1172,22 @@ final class Tab {
     }
 }
 
+final class AgentBadgeView: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.systemOrange.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 3, yRadius: 3).fill()
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 8.5, weight: .bold),
+            .foregroundColor: NSColor.white,
+        ]
+        let text = "AI" as NSString
+        let size = text.size(withAttributes: attributes)
+        text.draw(at: NSPoint(x: (bounds.width - size.width) / 2,
+                              y: (bounds.height - size.height) / 2),
+                  withAttributes: attributes)
+    }
+}
+
 final class TabItemView: NSView {
     // The callbacks hand back the view rather than an index, so TabBarView can
     // read `index` at call time. Baking the index into the closure only worked
@@ -1186,7 +1202,7 @@ final class TabItemView: NSView {
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
     private let closeButton = NSButton()
-    private let agentBadge = NSTextField(labelWithString: "AI")
+    private let agentBadge = AgentBadgeView()
     private var hovering = false
     private var trackingAreaRef: NSTrackingArea?
     private var middleDownInside = false
@@ -1238,14 +1254,6 @@ final class TabItemView: NSView {
         closeButton.isHidden = true
         addSubview(closeButton)
 
-        agentBadge.font = .systemFont(ofSize: 8.5, weight: .bold)
-        agentBadge.textColor = .white
-        agentBadge.backgroundColor = .systemOrange
-        agentBadge.drawsBackground = true
-        agentBadge.isBezeled = false
-        agentBadge.alignment = .center
-        agentBadge.wantsLayer = true
-        agentBadge.layer?.cornerRadius = 3
         agentBadge.isHidden = true
         addSubview(agentBadge)
 
@@ -1345,7 +1353,7 @@ final class TabItemView: NSView {
         closeButton.frame = NSRect(x: b.width - 20, y: (b.height - 16) / 2, width: 16, height: 16)
         iconView.frame = NSRect(x: 8, y: (b.height - 14) / 2, width: 14, height: 14)
         agentBadge.frame = NSRect(x: iconView.isHidden ? 8 : 27,
-                                  y: (b.height - 13) / 2, width: 17, height: 13)
+                                  y: (b.height - 13) / 2, width: 18, height: 13)
         let labelX: CGFloat = isAgent ? agentBadge.frame.maxX + 5 : (iconView.isHidden ? 9 : 27)
         let labelRight: CGFloat = closeButton.isHidden ? 8 : 22
         label.frame = NSRect(x: labelX, y: (b.height - 15) / 2,
@@ -1366,8 +1374,9 @@ func performTitlebarDoubleClick(on window: NSWindow?) {
     }
 }
 
-final class TabBarView: NSVisualEffectView {
+final class TabBarView: NSView {
     static let height: CGFloat = 34
+    override var isOpaque: Bool { true }
     // The traffic lights are hidden but appear on hover over the top-left
     // corner. Without this inset they would draw on top of the first tab.
     static let trafficLightInset: CGFloat = 78
@@ -1388,11 +1397,11 @@ final class TabBarView: NSVisualEffectView {
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        material = .hudWindow
-        blendingMode = .withinWindow
-        state = .active
+        // Opaque, matching the window background: an NSVisualEffectView here
+        // turned the whole titlebar strip translucent as soon as a second tab
+        // made the bar visible.
         wantsLayer = true
-
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.04, alpha: 1).cgColor
         addButton.isBordered = false
         addButton.bezelStyle = .inline
         addButton.title = "+"
@@ -1611,8 +1620,6 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
     private let linkHoverView = NSVisualEffectView()
     private let linkHoverLabel = NSTextField(labelWithString: "")
     private let translatePopover = TranslatePopover()
-    private let systemTranslate = SystemTranslationOverlay()
-    private let translator = Translator()
     private var closedTabs: [URL] = []
     private var faviconCache: [String: NSImage] = [:]
     private var keepAwakeActivity: NSObjectProtocol?
@@ -1653,6 +1660,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
     private var insecureAllowedHosts: Set<String> = []
     // Certificate warnings already spoken, one per host per window.
     private var announcedCertHosts: Set<String> = []
+    // Per-window override for CaptureGuard. Off by default; the Tools item
+    // lets the user allow a window-scoped capture when they need one.
+    private var captureAllowed = false
+    // Last tab refreshTabs laid out, so background tab changes do not steal
+    // focus from the user's current tab or close the HUD.
+    private weak var lastActiveTab: Tab?
     var profileID: String { profile.id }
     var onClose: (() -> Void)?
 
@@ -1714,6 +1727,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
         window.contentView = container
 
         configure(tabs[0])
+        lastActiveTab = tabs[0]
         tabs[0].webView.frame = container.bounds
         container.addSubview(tabs[0].webView)
 
@@ -1840,12 +1854,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
         return tab
     }
 
-    func selectTab(at index: Int) {
+    func selectTab(at index: Int, focus: Bool = true) {
         guard tabs.indices.contains(index), index != activeIndex else { return }
         // Clears the find highlight on the tab being left, before it goes.
         hideFindBar()
         activeIndex = index
-        refreshTabs()
+        refreshTabs(focus: focus)
     }
 
     func closeTab(at index: Int, recordClosed: Bool = true) {
@@ -1884,8 +1898,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
         refreshTabs()
     }
 
-    private func refreshTabs() {
+    private func refreshTabs(focus: Bool = true) {
         guard let container = window?.contentView else { return }
+        let previousActive = lastActiveTab
+        let activeChanged = previousActive !== activeTab
+        lastActiveTab = activeTab
         for tab in tabs where tab !== activeTab {
             if tab.isAgent {
                 // Background agent tabs stay attached, parked under the
@@ -1895,13 +1912,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
                 // bottom of the stack. The frame is set by hand: autoresizing
                 // only stretches a view when the container resizes, and a
                 // parked view may be attached after that resize happened.
-                tab.webView.frame = container.bounds
-                container.addSubview(tab.webView, positioned: .below, relativeTo: nil)
+                if tab.webView.superview !== container || tab === previousActive {
+                    tab.webView.frame = container.bounds
+                    container.addSubview(tab.webView, positioned: .below, relativeTo: nil)
+                }
             } else if tab.webView.superview != nil {
                 tab.webView.removeFromSuperview()
             }
         }
-        if activeTab.webView.superview == nil || activeTab.isAgent {
+        if activeTab.webView.superview !== container || (activeChanged && activeTab.isAgent) {
             // Re-adding a parked agent view lifts it back above the others.
             activeTab.webView.frame = container.bounds
             container.addSubview(activeTab.webView, positioned: .below,
@@ -1916,7 +1935,6 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
         tabBar.isHidden = !tabBarVisible
         // The bubble belongs to the page it hovered over, not the window.
         setLinkHover(nil)
-        dismissTranslate()
         refreshKeepAwake()
         // The tab bar sits in the titlebar strip, which the WindowServer claims
         // as a window-drag region from outside this process. No view-level
@@ -1935,16 +1953,22 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
         let p = activeTab.lastProgress
         progressBar.alphaValue = (p > 0 && p < 1) ? 1 : 0
         layoutOverlays()
-        // The HUD is the address bar for the page you are on, so it must not
-        // survive a tab switch carrying the previous tab's URL.
-        if hud.isHidden {
-            window?.makeFirstResponder(activeTab.webView)
-        } else {
-            hideHUD()
+        // A background tab being added, closed or reordered must not touch the
+        // user's focus or the HUD. Only an actual front-tab change may move
+        // first responder / dismiss the translation bubble / swap the sidebar.
+        if activeChanged {
+            dismissTranslate()
+            if focus {
+                if hud.isHidden {
+                    window?.makeFirstResponder(activeTab.webView)
+                } else {
+                    hideHUD()
+                }
+            }
+            // The sidebar follows the front tab: a tab that never opened it shows
+            // no sidebar at all, and the tab that did keeps its own conversation.
+            syncAISidebar()
         }
-        // The sidebar follows the front tab: a tab that never opened it shows no
-        // sidebar at all, and the tab that did keeps its own conversation.
-        syncAISidebar()
     }
 
     private func tab(for webView: WKWebView) -> Tab? {
@@ -2291,6 +2315,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
     @objc func toggleTranslateOnShift(_ sender: Any?) {
         TranslatePreference.set(!TranslatePreference.isOn)
         if !TranslatePreference.isOn { dismissTranslate() }
+    }
+
+    @objc func toggleCaptureAllowed(_ sender: Any?) {
+        captureAllowed.toggle()
+        CaptureGuard.setAllowed(captureAllowed, for: window)
+        showToast(captureAllowed
+            ? "Screen capture allowed for this window"
+            : "Screen capture blocked for this window")
     }
 
     @objc func toggleProfileChip(_ sender: Any?) {
@@ -3116,12 +3148,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
 
     // MARK: Selection translate
 
-    private func handleTranslateMessage(_ body: [String: Any], from wv: BrowserWebView) {
+    private func handleTranslateMessage(_ body: [String: Any], from wv: BrowserWebView,
+                                        force: Bool = false) {
         if body["dismiss"] as? Bool == true {
             dismissTranslate()
             return
         }
-        guard TranslatePreference.isOn,
+        guard force || TranslatePreference.isOn,
               let raw = body["text"] as? String,
               !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         func num(_ key: String) -> CGFloat {
@@ -3136,24 +3169,34 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
                           width: max(num("w") * scale, 2), height: max(num("h") * scale, 2))
         rect = rect.intersection(wv.bounds)
         guard !rect.isNull, !rect.isEmpty else { return }
-        // The system overlay WebKit's context-menu Translate uses is the
-        // primary path; the AI stream only runs when that service is missing.
-        if systemTranslate.show(text: raw, relativeTo: rect, of: wv) { return }
-        translatePopover.show(relativeTo: rect, of: wv)
-        translator.translate(
-            raw,
-            onUpdate: { [weak self] text, note in
-                self?.translatePopover.update(text, note: note)
-            },
-            onFinish: { [weak self] error in
-                guard let error else { return }
-                self?.translatePopover.fail(error.localizedDescription)
-            })
+        translatePopover.show(text: raw, relativeTo: rect, of: wv)
+    }
+
+    @objc func translateSelection(_ sender: Any?) {
+        guard !activeTab.onStartPage, webView.url != nil else {
+            showToast("Open a page and select some text first")
+            return
+        }
+        let target = webView
+        target.evaluateJavaScript(translateSelectionScript, in: nil,
+                                  in: chromelessWorld) { [weak self, weak target] result in
+            guard let self, let target else { return }
+            switch result {
+            case .failure:
+                self.showToast("Could not read the selection")
+            case .success(let value):
+                guard let body = value as? [String: Any],
+                      let text = body["text"] as? String,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    self.showToast("Select some text first")
+                    return
+                }
+                self.handleTranslateMessage(body, from: target, force: true)
+            }
+        }
     }
 
     private func dismissTranslate() {
-        translator.cancel()
-        systemTranslate.close()
         translatePopover.close()
     }
 
@@ -3726,58 +3769,62 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
         AdBlockSettingsWindowController.shared.present()
     }
 
-    // Wipes one domain out of this window's data store — cookies, cache, local
-    // storage, everything WebKit keeps — plus the history the profile recorded
-    // for it. The field opens prefilled with the current page's domain, since
-    // "clear this site" is the common case; typing any domain works too.
+    // Wipes selected data for one host or subdomain — exact host by default,
+    // optionally including subdomains — plus the history and in-memory
+    // permissions the profile recorded for it. The field opens prefilled with
+    // the current page's host, not its registrable domain, so clearing
+    // fe.haiho.net leaves www.haiho.net alone.
     @objc func clearSiteData(_ sender: Any?) {
-        let alert = NSAlert()
-        alert.messageText = "Clear Site Data"
-        alert.informativeText = isPrivate
-            ? "Deletes cookies, cache, and site storage for one domain. Private windows record no history."
-            : "Deletes cookies, cache, site storage, and history for one domain in the “\(profile.name)” profile."
-        alert.addButton(withTitle: "Clear")
-        alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
-        field.placeholderString = "example.com"
-        field.stringValue = AdBlockManager.domain(for: webView.url) ?? ""
-        alert.accessoryView = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard let domain = siteDomain(from: field.stringValue) else {
-            let typed = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !typed.isEmpty { showToast("“\(typed)” is not a domain") }
-            return
-        }
+        let currentHost = webView.url?.host ?? ""
+        guard let selection = ClearSiteDataDialog.present(
+            defaultHost: currentHost, isPrivate: isPrivate, profileName: profile.name) else { return }
+        let host = selection.host
+        let includeSubdomains = selection.includeSubdomains
+        let selectedTypes = selection.types
         let profile = self.profile
         let isPrivate = self.isPrivate
         let dataStore = webView.configuration.websiteDataStore
-        let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        dataStore.fetchDataRecords(ofTypes: types) { [weak self] records in
-            // A record's displayName is a host; reducing both sides to the
-            // registrable domain covers every subdomain at once.
-            let matches = records.filter { registrableDomain(for: $0.displayName) == domain }
-            dataStore.removeData(ofTypes: types, for: matches) { [weak self] in
-                DispatchQueue.main.async { [weak self] in
-                    if !isPrivate {
-                        profileStore.removeHistory(forDomain: domain, in: profile)
-                    }
-                    guard let self else { return }
-                    self.faviconCache = self.faviconCache.filter {
-                        registrableDomain(for: $0.key) != domain
-                    }
-                    self.permissionChoices = self.permissionChoices.filter {
-                        $0.key.split(separator: "|").last
-                            .flatMap { registrableDomain(for: String($0)) } != domain
-                    }
-                    // Reloading a page on the wiped domain is the visible half
-                    // of the feedback — a logged-out page says more than a toast.
-                    if AdBlockManager.domain(for: self.webView.url) == domain {
-                        self.reloadPage(nil)
-                    }
-                    self.showToast(matches.isEmpty
-                        ? "No stored data for \(domain)"
-                        : "Cleared data for \(domain)")
+        let finish: (Int) -> Void = { [weak self] matched in
+            guard let self else { return }
+            if !isPrivate && selection.clearsHistory {
+                profileStore.removeHistory(forHost: host,
+                                           includeSubdomains: includeSubdomains,
+                                           in: profile)
+            }
+            if selection.clearsPermissions {
+                self.permissionChoices = self.permissionChoices.filter { entry in
+                    let part = entry.key.split(separator: "|").last.map { String($0) } ?? ""
+                    return !hostMatches(part, target: host, includeSubdomains: includeSubdomains)
                 }
+            }
+            self.faviconCache = self.faviconCache.filter { entry in
+                !hostMatches(entry.key, target: host, includeSubdomains: includeSubdomains)
+            }
+            // Reloading a page on the wiped host is the visible half of the
+            // feedback — a logged-out page says more than a toast.
+            if hostMatches(self.webView.url?.host, target: host,
+                           includeSubdomains: includeSubdomains) {
+                self.reloadPage(nil)
+            }
+            self.showToast(matched > 0
+                ? "Cleared data for \(host)"
+                : "No stored data for \(host)")
+        }
+        guard !selectedTypes.isEmpty else {
+            DispatchQueue.main.async { finish(0) }
+            return
+        }
+        dataStore.fetchDataRecords(ofTypes: selectedTypes) { records in
+            let matches = records.filter {
+                hostMatches($0.displayName, target: host,
+                            includeSubdomains: includeSubdomains)
+            }
+            guard !matches.isEmpty else {
+                DispatchQueue.main.async { finish(0) }
+                return
+            }
+            dataStore.removeData(ofTypes: selectedTypes, for: matches) {
+                DispatchQueue.main.async { finish(matches.count) }
             }
         }
     }
@@ -3841,6 +3888,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
             return true
         case #selector(toggleTranslateOnShift(_:)):
             menuItem.state = TranslatePreference.isOn ? .on : .off
+            return true
+        case #selector(translateSelection(_:)):
+            return !activeTab.onStartPage && webView.url != nil
+        case #selector(toggleCaptureAllowed(_:)):
+            menuItem.state = captureAllowed ? .on : .off
             return true
         case #selector(toggleProfileChip(_:)):
             menuItem.state = ProfileChipPreference.isOn ? .on : .off
@@ -4256,7 +4308,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate,
     func webView(_ webView: WKWebView, getContextMenuFromProposedMenu menu: NSMenu,
                  forElement elementInfo: Any, userInfo: Any?,
                  completionHandler: @escaping (NSMenu?) -> Void) {
-        completionHandler(isSessionHost(webView.url) ? nil : menu)
+        guard !isSessionHost(webView.url) else {
+            completionHandler(nil)
+            return
+        }
+        let translate = NSMenuItem(title: "Translate Selected Text…",
+                                   action: #selector(translateSelection(_:)), keyEquivalent: "")
+        translate.target = self
+        menu.insertItem(translate, at: 0)
+        menu.insertItem(.separator(), at: 1)
+        completionHandler(menu)
     }
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
@@ -4751,48 +4812,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         viewMenu.addItem(withTitle: "Show Profile Button",
                          action: #selector(BrowserWindowController.toggleProfileChip(_:)), keyEquivalent: "")
         viewMenu.addItem(.separator())
-        let aiSidebar = viewMenu.addItem(
-            withTitle: "AI Sidebar",
-            action: #selector(BrowserWindowController.toggleAISidebar(_:)), keyEquivalent: "a")
-        aiSidebar.keyEquivalentModifierMask = [.command, .shift]
-        viewMenu.addItem(withTitle: "Show AI Button",
-                         action: #selector(BrowserWindowController.toggleAIButton(_:)), keyEquivalent: "")
-        viewMenu.addItem(withTitle: "AI Settings…",
-                         action: #selector(BrowserWindowController.showAISettings(_:)), keyEquivalent: "")
-        viewMenu.addItem(withTitle: "Translate Selection on ⇧",
-                         action: #selector(BrowserWindowController.toggleTranslateOnShift(_:)), keyEquivalent: "")
-        viewMenu.addItem(withTitle: "Remote Control…",
-                         action: #selector(BrowserWindowController.showRemoteSettings(_:)), keyEquivalent: "")
-        viewMenu.addItem(.separator())
-        let siteBlocking = viewMenu.addItem(
-            withTitle: "Block Ads on This Site",
-            action: #selector(BrowserWindowController.toggleSiteBlocking(_:)), keyEquivalent: "b")
-        siteBlocking.keyEquivalentModifierMask = [.command, .shift]
-        let picker = viewMenu.addItem(
-            withTitle: "Pick Element to Hide…",
-            action: #selector(BrowserWindowController.pickElementToBlock(_:)), keyEquivalent: "e")
-        picker.keyEquivalentModifierMask = [.command, .shift, .control]
-        viewMenu.addItem(withTitle: "Ad Blocking…",
-                         action: #selector(BrowserWindowController.showAdBlockSettings(_:)), keyEquivalent: "")
-        viewMenu.addItem(.separator())
-        // ⌫ is Chrome's Clear Browsing Data shortcut, so the muscle memory
-        // already knows where this lives.
-        let clearSite = viewMenu.addItem(
-            withTitle: "Clear Site Data…",
-            action: #selector(BrowserWindowController.clearSiteData(_:)),
-            keyEquivalent: "\u{8}")
-        clearSite.keyEquivalentModifierMask = [.command, .shift]
-        viewMenu.addItem(.separator())
-        let inspector = viewMenu.addItem(
-            withTitle: "Show Web Inspector",
-            action: #selector(BrowserWindowController.toggleWebInspector(_:)),
-            keyEquivalent: String(UnicodeScalar(UInt32(NSF12FunctionKey))!))
-        inspector.keyEquivalentModifierMask = []
-        viewMenu.addItem(.separator())
         let fullScreen = viewMenu.addItem(withTitle: "Enter Full Screen",
                                           action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullScreen.keyEquivalentModifierMask = [.command, .control]
         main.addItem(withTitle: "View", action: nil, keyEquivalent: "").submenu = viewMenu
+
+        let toolsMenu = NSMenu(title: "Tools")
+        toolsMenu.addItem(withTitle: "Allow Screen Capture in This Window",
+                          action: #selector(BrowserWindowController.toggleCaptureAllowed(_:)),
+                          keyEquivalent: "")
+        toolsMenu.addItem(.separator())
+        let translateSelected = toolsMenu.addItem(
+            withTitle: "Translate Selected Text…",
+            action: #selector(BrowserWindowController.translateSelection(_:)), keyEquivalent: "t")
+        translateSelected.keyEquivalentModifierMask = [.command, .option]
+        toolsMenu.addItem(withTitle: "Translate Selection on ⇧",
+                          action: #selector(BrowserWindowController.toggleTranslateOnShift(_:)),
+                          keyEquivalent: "")
+        toolsMenu.addItem(.separator())
+        let aiSidebar = toolsMenu.addItem(
+            withTitle: "AI Sidebar",
+            action: #selector(BrowserWindowController.toggleAISidebar(_:)), keyEquivalent: "a")
+        aiSidebar.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(withTitle: "Show AI Button",
+                          action: #selector(BrowserWindowController.toggleAIButton(_:)), keyEquivalent: "")
+        toolsMenu.addItem(withTitle: "AI Settings…",
+                          action: #selector(BrowserWindowController.showAISettings(_:)), keyEquivalent: "")
+        toolsMenu.addItem(.separator())
+        let siteBlocking = toolsMenu.addItem(
+            withTitle: "Block Ads on This Site",
+            action: #selector(BrowserWindowController.toggleSiteBlocking(_:)), keyEquivalent: "b")
+        siteBlocking.keyEquivalentModifierMask = [.command, .shift]
+        let picker = toolsMenu.addItem(
+            withTitle: "Pick Element to Hide…",
+            action: #selector(BrowserWindowController.pickElementToBlock(_:)), keyEquivalent: "e")
+        picker.keyEquivalentModifierMask = [.command, .shift, .control]
+        toolsMenu.addItem(withTitle: "Ad Blocking…",
+                          action: #selector(BrowserWindowController.showAdBlockSettings(_:)), keyEquivalent: "")
+        toolsMenu.addItem(.separator())
+        // ⌫ is Chrome's Clear Browsing Data shortcut, so the muscle memory
+        // already knows where this lives.
+        let clearSite = toolsMenu.addItem(
+            withTitle: "Clear Site Data…",
+            action: #selector(BrowserWindowController.clearSiteData(_:)),
+            keyEquivalent: "\u{8}")
+        clearSite.keyEquivalentModifierMask = [.command, .shift]
+        toolsMenu.addItem(.separator())
+        toolsMenu.addItem(withTitle: "Remote Control…",
+                          action: #selector(BrowserWindowController.showRemoteSettings(_:)), keyEquivalent: "")
+        toolsMenu.addItem(.separator())
+        let inspector = toolsMenu.addItem(
+            withTitle: "Show Web Inspector",
+            action: #selector(BrowserWindowController.toggleWebInspector(_:)),
+            keyEquivalent: String(UnicodeScalar(UInt32(NSF12FunctionKey))!))
+        inspector.keyEquivalentModifierMask = []
+        main.addItem(withTitle: "Tools", action: nil, keyEquivalent: "").submenu = toolsMenu
 
         let historyMenu = NSMenu(title: "History")
         historyMenu.addItem(withTitle: "Back",
