@@ -79,7 +79,7 @@ final class TLSAudit {
     /// same as a different issuer.
     private static func issuerFields(of cert: SecCertificate) -> (org: String?, cn: String?) {
         let keys = [kSecOIDX509V1IssuerName] as CFArray
-        guard let raw = SecCertificateCopyValues(cert, keys, nil) as? NSDictionary,
+        guard let raw = SecCertificateCopyValues(cert, keys, nil) as NSDictionary?,
               let entry = raw.object(forKey: kSecOIDX509V1IssuerName) as? NSDictionary,
               let fields = entry.object(forKey: kSecPropertyKeyValue) as? [NSDictionary]
         else { return (nil, nil) }
