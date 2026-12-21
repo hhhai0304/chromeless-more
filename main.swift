@@ -515,6 +515,7 @@ private let startPageTemplate = #"""
     <div class="k"><kbd>&#8679;&#8984; H</kbd></div><div>home &mdash; back to this page</div>
     <div class="k"><kbd>&#8984; =</kbd> <kbd>&#8984; &minus;</kbd> <kbd>&#8984; 0</kbd></div><div>zoom</div>
     <div class="k"><kbd>&#8679;&#8984; C</kbd></div><div>copy current url</div>
+    <div class="k"><kbd>&#8679;&#8984; V</kbd></div><div>paste as plain text</div>
     <div class="k"><kbd>&#8679;&#8984; A</kbd></div><div>ai sidebar &mdash; asks about the tab you are on, one chat per tab</div>
     <div class="k"><kbd>&#8679;&#8984; B</kbd></div><div>ads are blocked everywhere &mdash; this lets them through on one site</div>
     <div class="k"><kbd>&#8963;&#8679;&#8984; E</kbd></div><div>point at anything on the page and hide it for good</div>
@@ -4771,6 +4772,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTableViewDataSource,
         editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        // WKWebView and NSTextView share this action; the focused editor handles it.
+        let pastePlainText = editMenu.addItem(
+            withTitle: "Paste as Plain Text",
+            action: #selector(NSTextView.pasteAsPlainText(_:)), keyEquivalent: "v")
+        pastePlainText.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Find…",

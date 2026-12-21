@@ -34,6 +34,7 @@ Everything is a keystroke (also listed on the start page and in the menu bar):
 | `⇧⌘H` | Home — back to the start page |
 | `⌘=` `⌘-` `⌘0` | Zoom in / out / reset (pinch works too) — level is remembered per site |
 | `⇧⌘C` | Copy the current URL |
+| `⇧⌘V` | Paste as plain text |
 | `⌘R` / `⇧⌘R` | Reload / reload ignoring cache |
 | `⇧⌘A` | AI sidebar for this tab — ask about the page you are on |
 | `⇧` with text selected | Translate the selection — Vietnamese by default, English if it already is |
